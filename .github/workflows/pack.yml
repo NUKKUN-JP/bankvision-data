@@ -1,0 +1,91 @@
+# v451: 材料パック（見る人のアプリが Neon を読まないための、その日の計算の材料と結果）を作って data ブランチに置く。
+#  日本時間 6:17 … 記録を更新（昨日まで）→ 今日と明日のパック
+#  日本時間 7:17〜21:17 の毎時 … 今日のパック（欠車・並びの変更を拾う）
+#  日本時間 21:47 … 明日のパック
+#  Actions の画面から手で動かすこともできる（Run workflow。what に today / tomorrow / update / 日付）
+#  要る Secrets：ADMIN_KEY。Variables：SITE_URL（無ければ https://velo.keirin.workers.dev）
+name: pack
+on:
+  schedule:
+    - cron: "17 21 * * *"
+    - cron: "17 22,23,0-12 * * *"
+    - cron: "47 12 * * *"
+  workflow_dispatch:
+    inputs:
+      what:
+        description: "today / tomorrow / update / 日付（例 20261201。空白で区切って複数）"
+        default: "today"
+permissions:
+  contents: write
+concurrency:
+  group: pack
+  cancel-in-progress: false
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 何をするか決める
+        id: plan
+        run: |
+          W="${{ github.event.inputs.what }}"
+          case "${{ github.event.schedule }}" in
+            "17 21 * * *") W="update today tomorrow" ;;
+            "47 12 * * *") W="tomorrow" ;;
+            "17 22,23,0-12 * * *") W="today" ;;
+          esac
+          [ -z "$W" ] && W="today"
+          UPD=no; case " $W " in *" update "*) UPD=yes ;; esac
+          DATES=$(echo "$W" | tr ' ' '\n' | grep -v '^update$' | tr '\n' ' ')
+          [ -z "$(echo $DATES)" ] && DATES="today"
+          echo "update=$UPD" >> $GITHUB_OUTPUT
+          echo "dates=$DATES" >> $GITHUB_OUTPUT
+          echo "するとこ: 更新=$UPD・パック=$DATES"
+      - name: ブラウザを用意
+        run: |
+          mkdir -p /tmp/au && cp scripts/*.mjs /tmp/au/
+          cd /tmp/au && npm init -y >/dev/null && npm i playwright@1.49.1 >/dev/null
+          npx playwright install --with-deps chromium
+      - name: 記録を更新（昨日まで）
+        if: steps.plan.outputs.update == 'yes'
+        continue-on-error: true
+        working-directory: /tmp/au
+        env:
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: node auto-update.mjs
+      - name: data ブランチを用意
+        run: |
+          git config --global user.name "bankvision-pack"
+          git config --global user.email "actions@users.noreply.github.com"
+          URL="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git clone --depth 1 --branch data "$URL" /tmp/data 2>/dev/null; then echo "data ブランチあり"; else
+            mkdir -p /tmp/data && cd /tmp/data && git init -q && git remote add origin "$URL" && echo '{"v":1,"dates":{}}' > index.json; fi
+      - name: 材料パックを作る
+        working-directory: /tmp/au
+        env:
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+          SITE_URL: ${{ vars.SITE_URL }}
+          OUT_DIR: /tmp/data
+        run: node pack-build.mjs ${{ steps.plan.outputs.dates }}
+      - name: data ブランチに置く（1つの記録だけに置き換える）
+        working-directory: /tmp/data
+        run: |
+          git checkout -q --orphan next
+          git add -A
+          git commit -q -m "材料パック $(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M')"
+          git push -q -f origin next:data
+          du -sh pack 2>/dev/null || true
+      - name: 失敗したときの画面
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-error
+          path: |
+            /tmp/au/pack-error.png
+            /tmp/au/auto-update-error.png
+          if-no-files-found: ignore
